@@ -8,7 +8,7 @@ import {
   type Pubkey,
 } from './vendor/makefun-bot.ts';
 
-export interface HarvestConfig {
+export interface StrategyConfig {
   velWindow: number;
   minRealBuySol: number;
   minRecentRealBuyers: number;
@@ -20,20 +20,24 @@ export interface HarvestConfig {
   minSellCount: number;
   requireDevSold: boolean;
   minBuySellRatio: number;
+  minEntryNetSol: number;
   minRealSol: number;
-  maxRealSol: number;
+  maxEntryRealSol: number;
+  maxAddRealSol: number;
   harvestRealSol: number;
   maxEntriesPerMint: number;
   minAgeSlots: number;
   maxAgeSlots: number;
   nearPeakRatio: number;
   pyramidRealBuyers: number;
+  minAddNetSol: number;
+  minAddGain: number;
   maxPosEquityFrac: number;
   maxTotalEquityFrac: number;
   stopLossFrac: number;
   trailArmFrac: number;
   trailDropFrac: number;
-  exitVelDropBuyers: number;
+  highCurveTrailDrop: number;
   maxHoldSlots: number;
   cooldownSlots: number;
   buySlippageBps: number;
@@ -41,7 +45,7 @@ export interface HarvestConfig {
   probeSol: number;
 }
 
-export const DEFAULT_CONFIG: HarvestConfig = {
+export const DEFAULT_CONFIG: StrategyConfig = {
   velWindow: 30,
   minRealBuySol: 0.05,
   minRecentRealBuyers: 26,
@@ -53,24 +57,28 @@ export const DEFAULT_CONFIG: HarvestConfig = {
   minSellCount: 12,
   requireDevSold: true,
   minBuySellRatio: 1.25,
+  minEntryNetSol: 1.0,
   minRealSol: 28,
-  maxRealSol: 56,
-  harvestRealSol: 72,
+  maxEntryRealSol: 36,
+  maxAddRealSol: 48,
+  harvestRealSol: 75,
   maxEntriesPerMint: 1,
   minAgeSlots: 15,
-  maxAgeSlots: 1500,
+  maxAgeSlots: 1700,
   nearPeakRatio: 0.85,
-  pyramidRealBuyers: 16,
-  maxPosEquityFrac: 0.45,
-  maxTotalEquityFrac: 0.85,
-  stopLossFrac: 0.18,
-  trailArmFrac: 0.20,
-  trailDropFrac: 0.12,
-  exitVelDropBuyers: 6,
-  maxHoldSlots: 900,
+  pyramidRealBuyers: 9,
+  minAddNetSol: -1.2,
+  minAddGain: -0.04,
+  maxPosEquityFrac: 0.64,
+  maxTotalEquityFrac: 0.96,
+  stopLossFrac: 0.22,
+  trailArmFrac: 0.45,
+  trailDropFrac: 0.22,
+  highCurveTrailDrop: 0.08,
+  maxHoldSlots: 3000,
   cooldownSlots: 150,
   buySlippageBps: 1500,
-  targetMints: 22,
+  targetMints: 23,
   probeSol: 0.011,
 };
 
@@ -81,7 +89,7 @@ interface RecentTrade {
   user: Pubkey;
 }
 
-interface CurveBook {
+interface MintTrack {
   mint: Pubkey;
   creator: Pubkey;
   createSlot: number;
@@ -96,6 +104,7 @@ interface CurveBook {
   peakRealSol: number;
   lastRealSol: number;
   lastPrice: number;
+  lastTradeSlot: number;
   lastWasBuy: boolean;
   complete: boolean;
   recent: RecentTrade[];
@@ -104,7 +113,7 @@ interface CurveBook {
   isProbe: boolean;
 }
 
-interface PositionState {
+interface PositionTrack {
   openSlot: number;
   peakPrice: number;
   entryPrice: number;
@@ -114,8 +123,9 @@ interface PositionState {
 
 const LAMPORTS = 1e9;
 const FEE_BPS = 125n;
+const RESERVE_CASH_LAMPORTS = 50_000_000n;
 
-function estimateCloseValue(mark: Mark | undefined, tokens: bigint): bigint {
+function estimateCloseLamports(mark: Mark | undefined, tokens: bigint): bigint {
   if (!mark || tokens <= 0n) return 0n;
   const vq = BigInt(mark.virtual_quote_reserves);
   const vt = BigInt(mark.virtual_token_reserves);
@@ -127,16 +137,16 @@ function estimateCloseValue(mark: Mark | undefined, tokens: bigint): bigint {
   return gross > fee ? gross - fee : 0n;
 }
 
-export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
-  const books = new Map<Pubkey, CurveBook>();
-  const posMeta = new Map<Pubkey, PositionState>();
+export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
+  const tracks = new Map<Pubkey, MintTrack>();
+  const posMeta = new Map<Pubkey, PositionTrack>();
   const tradedMints = new Set<Pubkey>();
   let firstSlot = -1;
 
-  const getBook = (mint: Pubkey): CurveBook => {
-    let b = books.get(mint);
-    if (!b) {
-      b = {
+  const getTrack = (mint: Pubkey): MintTrack => {
+    let t = tracks.get(mint);
+    if (!t) {
+      t = {
         mint,
         creator: '',
         createSlot: -1,
@@ -151,6 +161,7 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
         peakRealSol: 0,
         lastRealSol: 0,
         lastPrice: 0,
+        lastTradeSlot: -1,
         lastWasBuy: false,
         complete: false,
         recent: [],
@@ -158,9 +169,9 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
         entries: 0,
         isProbe: false,
       };
-      books.set(mint, b);
+      tracks.set(mint, t);
     }
-    return b;
+    return t;
   };
 
   return {
@@ -174,12 +185,12 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
             tradedMints.add(fill.mint);
           }
           if (fill.side === 'buy' && !posMeta.has(fill.mint)) {
-            const b = books.get(fill.mint);
+            const tr = tracks.get(fill.mint);
             posMeta.set(fill.mint, {
               openSlot: slot,
-              peakPrice: b?.lastPrice ?? 0,
-              entryPrice: b?.lastPrice ?? 0,
-              isProbe: b?.isProbe ?? false,
+              peakPrice: tr?.lastPrice ?? 0,
+              entryPrice: tr?.lastPrice ?? 0,
+              isProbe: tr?.isProbe ?? false,
               closing: false,
             });
           }
@@ -188,36 +199,38 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
 
       const activeMints = new Set<Pubkey>();
       for (const ev of batch.events) {
-        const b = getBook(ev.mint);
+        const tr = getTrack(ev.mint);
         activeMints.add(ev.mint);
         if (ev.event === 'CreateEvent') {
-          b.createSlot = ev.slot;
-          b.creator = ev.user;
+          tr.createSlot = ev.slot;
+          tr.creator = ev.user;
         } else if (ev.event === 'TradeEvent') {
-          if (b.createSlot < 0) b.createSlot = ev.slot;
+          if (tr.createSlot < 0) tr.createSlot = ev.slot;
           const rs = Number(ev.real_quote_reserves) / LAMPORTS;
           const vs = Number(ev.virtual_quote_reserves);
           const vt = Number(ev.virtual_token_reserves);
           const sol = Number(ev.quote_amount) / LAMPORTS;
-          b.lastRealSol = rs;
-          if (rs > b.peakRealSol) b.peakRealSol = rs;
-          if (vt > 0) b.lastPrice = vs / vt;
-          b.lastWasBuy = ev.is_buy;
+          tr.lastRealSol = rs;
+          tr.lastTradeSlot = ev.slot;
+          if (rs > tr.peakRealSol) tr.peakRealSol = rs;
+          if (vt > 0) tr.lastPrice = vs / vt;
+          tr.lastWasBuy = ev.is_buy;
           if (ev.is_buy) {
-            b.buyers.add(ev.user);
-            const nv = (b.buyerVol.get(ev.user) ?? 0) + sol;
-            b.buyerVol.set(ev.user, nv);
-            if (nv >= cfg.minRealBuySol) b.realBuyers.add(ev.user);
-            b.buyCount++;
-            b.totalBuySol += sol;
+            tr.buyers.add(ev.user);
+            const prev = tr.buyerVol.get(ev.user) ?? 0;
+            const nv = prev + sol;
+            tr.buyerVol.set(ev.user, nv);
+            if (nv >= cfg.minRealBuySol) tr.realBuyers.add(ev.user);
+            tr.buyCount++;
+            tr.totalBuySol += sol;
           } else {
-            b.sellCount++;
-            b.totalSellSol += sol;
-            if (ev.user === b.creator) b.devSold = true;
+            tr.sellCount++;
+            tr.totalSellSol += sol;
+            if (ev.user === tr.creator) tr.devSold = true;
           }
-          b.recent.push({ slot: ev.slot, isBuy: ev.is_buy, sol, user: ev.user });
+          tr.recent.push({ slot: ev.slot, isBuy: ev.is_buy, sol, user: ev.user });
         } else if (ev.event === 'CompleteEvent') {
-          b.complete = true;
+          tr.complete = true;
         }
       }
 
@@ -226,10 +239,10 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
         const p = openPositions.get(mint);
         if (!p || p.token_amount <= 0n) {
           posMeta.delete(mint);
-          const b = books.get(mint);
-          if (b) {
-            b.coolUntil = slot + (b.isProbe ? 400 : cfg.cooldownSlots);
-            b.isProbe = false;
+          const tr = tracks.get(mint);
+          if (tr) {
+            tr.coolUntil = slot + (tr.isProbe ? 400 : cfg.cooldownSlots);
+            tr.isProbe = false;
           }
         }
       }
@@ -240,14 +253,24 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
         }
         return false;
       };
+      const pendingBuyLamports = (mint: Pubkey): bigint => {
+        let sum = 0n;
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'buy') {
+            sum += BigInt(p.order.quote_lamports);
+          }
+        }
+        return sum;
+      };
+
       const markByMint = new Map<Pubkey, Mark>();
       for (const mk of batch.marks ?? []) markByMint.set(mk.mint, mk);
 
       let equity = state.cash;
       let totalCost = 0n;
       for (const [mint, p] of openPositions) {
-        totalCost += p.cost_lamports;
-        equity += estimateCloseValue(markByMint.get(mint), p.token_amount);
+        totalCost += p.cost_lamports + pendingBuyLamports(mint);
+        equity += estimateCloseLamports(markByMint.get(mint), p.token_amount);
       }
       const maxPosLamports = BigInt(Math.floor(Number(equity) * cfg.maxPosEquityFrac));
       const maxExpLamports = BigInt(Math.floor(Number(equity) * cfg.maxTotalEquityFrac));
@@ -256,14 +279,14 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
       const maxOrders = state.hello.caps.max_orders_per_batch;
       let cashLeft = state.freeCashLamports();
 
-      const windowFlow = (b: CurveBook) => {
-        while (b.recent.length > 0 && slot - b.recent[0].slot > cfg.velWindow) {
-          b.recent.shift();
+      const recentStats = (tr: MintTrack) => {
+        while (tr.recent.length > 0 && slot - tr.recent[0].slot > cfg.velWindow) {
+          tr.recent.shift();
         }
         const rb = new Set<Pubkey>();
         let buySol = 0;
         let sellSol = 0;
-        for (const rt of b.recent) {
+        for (const rt of tr.recent) {
           if (rt.isBuy) {
             buySol += rt.sol;
             if (rt.sol >= cfg.minRealBuySol) rb.add(rt.user);
@@ -275,50 +298,53 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
       };
 
       for (const [mint, pos] of openPositions) {
-        if (orders.length >= maxOrders) break;
-        if (pos.token_amount <= 0n) continue;
-        const b = books.get(mint);
-        if (!b || b.complete || hasPending(mint, 'sell')) continue;
+        if (orders.length >= maxOrders || pos.token_amount <= 0n) continue;
+        const tr = tracks.get(mint);
+        if (!tr || tr.complete || hasPending(mint, 'sell')) continue;
 
         let pm = posMeta.get(mint);
         if (!pm) {
           pm = {
             openSlot: slot,
-            peakPrice: b.lastPrice,
-            entryPrice: b.lastPrice,
-            isProbe: b.isProbe,
+            peakPrice: tr.lastPrice,
+            entryPrice: tr.lastPrice,
+            isProbe: tr.isProbe,
             closing: false,
           };
           posMeta.set(mint, pm);
         }
-        if (b.lastPrice > pm.peakPrice) pm.peakPrice = b.lastPrice;
+        if (tr.lastPrice > pm.peakPrice) pm.peakPrice = tr.lastPrice;
 
         const mark = markByMint.get(mint);
-        const val = estimateCloseValue(mark, pos.token_amount);
+        const val = estimateCloseLamports(mark, pos.token_amount);
         const costNum = Number(pos.cost_lamports);
         const valNum = Number(val);
         const ageHeld = slot - pm.openSlot;
 
-        const wf = windowFlow(b);
-        const extDrawdown = pm.peakPrice > 0 ? 1 - b.lastPrice / pm.peakPrice : 0;
-        const extGain = pm.entryPrice > 0 ? b.lastPrice / pm.entryPrice - 1 : 0;
+        const rs = recentStats(tr);
+        const extDrawdown = pm.peakPrice > 0 ? 1 - tr.lastPrice / pm.peakPrice : 0;
+        const extGain = pm.entryPrice > 0 ? tr.lastPrice / pm.entryPrice - 1 : 0;
         const peakGain = pm.entryPrice > 0 ? pm.peakPrice / pm.entryPrice - 1 : 0;
 
-        const hitHarvest = cfg.harvestRealSol > 0 && b.lastRealSol >= cfg.harvestRealSol;
+        const hitHarvest = cfg.harvestRealSol > 0 && tr.lastRealSol >= cfg.harvestRealSol;
         const hitStop = costNum > 0 && valNum <= costNum * (1 - cfg.stopLossFrac);
-        const effTrail = b.lastRealSol >= 55 ? cfg.trailDropFrac * 0.65 : cfg.trailDropFrac;
-        const hitTrail = peakGain >= cfg.trailArmFrac && extDrawdown >= effTrail;
-        const hitVelCollapse = ageHeld >= 30 && wf.rbCount < cfg.exitVelDropBuyers && wf.netSol < -1.0;
+        const effTrailDrop =
+          tr.lastRealSol >= 68
+            ? cfg.highCurveTrailDrop
+            : tr.lastRealSol >= 58
+              ? cfg.trailDropFrac * 0.65
+              : cfg.trailDropFrac;
+        const hitTrail = peakGain >= cfg.trailArmFrac && extDrawdown >= effTrailDrop;
         const hitTime = ageHeld >= cfg.maxHoldSlots;
 
-        if (pm.isProbe || pm.closing || hitHarvest || hitStop || hitTrail || hitVelCollapse || hitTime) {
+        if (pm.isProbe || pm.closing || hitHarvest || hitStop || hitTrail || hitTime) {
           pm.closing = true;
           let sellTok = pos.token_amount;
           if (mark) {
             const rq = BigInt(mark.real_quote_reserves);
             const vq = BigInt(mark.virtual_quote_reserves);
             const vt = BigInt(mark.virtual_token_reserves);
-            const maxQ = (rq * 75n) / 100n;
+            const maxQ = (rq * 92n) / 100n;
             if (vq > maxQ && maxQ > 0n) {
               const estQ = (sellTok * vq) / (vt + sellTok);
               if (estQ > maxQ) {
@@ -336,24 +362,24 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
           continue;
         }
 
+        const committed = pos.cost_lamports + pendingBuyLamports(mint);
         if (
-          activeMints.has(mint) &&
-          !hasPending(mint, 'buy') &&
-          b.lastWasBuy &&
-          b.lastRealSol >= cfg.minRealSol &&
-          b.lastRealSol <= cfg.maxRealSol &&
-          wf.rbCount >= cfg.pyramidRealBuyers &&
-          wf.netSol > 0 &&
-          extGain >= -0.02 &&
-          pos.cost_lamports < maxPosLamports &&
-          totalCost < maxExpLamports
+          !pm.isProbe &&
+          tr.lastRealSol >= cfg.minRealSol &&
+          tr.lastRealSol <= cfg.maxAddRealSol &&
+          rs.rbCount >= cfg.pyramidRealBuyers &&
+          rs.netSol >= cfg.minAddNetSol &&
+          extGain >= cfg.minAddGain &&
+          committed < maxPosLamports &&
+          totalCost < maxExpLamports &&
+          cashLeft > RESERVE_CASH_LAMPORTS + 15_000_000n
         ) {
-          const cap = (state.maxBuyLamports(mint) * 95n) / 100n;
-          const roomPos = maxPosLamports - pos.cost_lamports;
+          const cap = (state.maxBuyLamports(mint) * 96n) / 100n;
+          const roomPos = maxPosLamports - committed;
           const roomExp = maxExpLamports - totalCost;
           let spend = cap < roomPos ? cap : roomPos;
           if (spend > roomExp) spend = roomExp;
-          if (spend > cashLeft - 500_000n) spend = cashLeft - 500_000n;
+          if (spend > cashLeft - RESERVE_CASH_LAMPORTS) spend = cashLeft - RESERVE_CASH_LAMPORTS;
           if (spend >= 15_000_000n) {
             orders.push({
               mint,
@@ -372,46 +398,43 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
 
       for (const mint of activeMints) {
         if (orders.length >= maxOrders || openCount >= maxOpen) break;
-        if (totalCost >= maxExpLamports || cashLeft < 20_000_000n) break;
+        if (totalCost >= maxExpLamports || cashLeft < RESERVE_CASH_LAMPORTS + 20_000_000n) break;
         if (openPositions.has(mint) || hasPending(mint)) continue;
 
-        const b = books.get(mint);
-        if (!b || b.complete || slot < b.coolUntil || b.entries >= cfg.maxEntriesPerMint || !b.lastWasBuy) {
-          continue;
-        }
-        const age = slot - b.createSlot;
+        const tr = tracks.get(mint);
+        if (!tr || tr.complete || slot < tr.coolUntil || tr.entries >= cfg.maxEntriesPerMint || !tr.lastWasBuy) continue;
+        const age = slot - tr.createSlot;
         if (age < cfg.minAgeSlots || age > cfg.maxAgeSlots) continue;
-        if (b.lastRealSol < cfg.minRealSol || b.lastRealSol > cfg.maxRealSol) continue;
-        if (b.peakRealSol > 0 && b.lastRealSol < b.peakRealSol * cfg.nearPeakRatio) continue;
+        if (tr.lastRealSol < cfg.minRealSol || tr.lastRealSol > cfg.maxEntryRealSol) continue;
+        if (tr.peakRealSol > 0 && tr.lastRealSol < tr.peakRealSol * cfg.nearPeakRatio) continue;
 
-        const nb = b.buyers.size;
-        const realB = b.realBuyers.size;
-        if (cfg.requireDevSold && !b.devSold) continue;
-        if (b.sellCount < cfg.minSellCount) continue;
-        if (realB < cfg.minTotalRealBuyers) continue;
+        const nb = tr.buyers.size;
+        const realB = tr.realBuyers.size;
+        if (cfg.requireDevSold && !tr.devSold) continue;
+        if (tr.sellCount < cfg.minSellCount || realB < cfg.minTotalRealBuyers) continue;
         if (nb > 0 && realB / nb < cfg.minRealBuyerRatio) continue;
-        if (b.totalSellSol > 0 && b.totalBuySol / b.totalSellSol < cfg.minBuySellRatio) continue;
-        if (b.buyCount <= 0 || b.totalBuySol / b.buyCount > cfg.maxAvgBuySol) continue;
+        if (tr.totalSellSol > 0 && tr.totalBuySol / tr.totalSellSol < cfg.minBuySellRatio) continue;
+        if (tr.buyCount <= 0 || tr.totalBuySol / tr.buyCount > cfg.maxAvgBuySol) continue;
 
-        const vols = [...b.buyerVol.values()].sort((x, y) => y - x);
+        const vols = [...tr.buyerVol.values()].sort((a, b) => b - a);
         const top1 = vols[0] ?? 0;
         let top5 = 0;
         for (let k = 0; k < 5 && k < vols.length; k++) top5 += vols[k];
-        if (b.totalBuySol <= 0 || top1 / b.totalBuySol > cfg.maxTopBuyerShare) continue;
-        if (top5 / b.totalBuySol > cfg.maxTop5BuyerShare) continue;
+        if (tr.totalBuySol <= 0 || top1 / tr.totalBuySol > cfg.maxTopBuyerShare) continue;
+        if (top5 / tr.totalBuySol > cfg.maxTop5BuyerShare) continue;
 
-        const wf = windowFlow(b);
-        if (wf.rbCount < cfg.minRecentRealBuyers || wf.netSol < 1.0) continue;
+        const rs = recentStats(tr);
+        if (rs.rbCount < cfg.minRecentRealBuyers || rs.netSol < cfg.minEntryNetSol) continue;
 
-        const cap = (state.maxBuyLamports(mint) * 95n) / 100n;
+        const cap = (state.maxBuyLamports(mint) * 96n) / 100n;
         const roomExp = maxExpLamports - totalCost;
         let spend = cap < roomExp ? cap : roomExp;
         if (spend > maxPosLamports) spend = maxPosLamports;
-        if (spend > cashLeft - 500_000n) spend = cashLeft - 500_000n;
+        if (spend > cashLeft - RESERVE_CASH_LAMPORTS) spend = cashLeft - RESERVE_CASH_LAMPORTS;
         if (spend < 15_000_000n) continue;
 
-        b.isProbe = false;
-        b.entries++;
+        tr.isProbe = false;
+        tr.entries++;
         orders.push({
           mint,
           side: 'buy',
@@ -426,18 +449,18 @@ export function createHarvestBot(cfg: HarvestConfig = DEFAULT_CONFIG): Bot {
       const elapsedSlots = slot - firstSlot;
       const frac = Math.min(1, elapsedSlots / 38000);
       const needMoreMints = tradedMints.size < Math.floor(cfg.targetMints * frac);
-      if (needMoreMints && openCount < maxOpen && orders.length < maxOrders && cashLeft > 50_000_000n) {
+      if (needMoreMints && openCount < maxOpen && orders.length < maxOrders && cashLeft > RESERVE_CASH_LAMPORTS + 30_000_000n) {
         const probeLamports = BigInt(Math.floor(cfg.probeSol * LAMPORTS));
         for (const mint of activeMints) {
           if (openCount >= maxOpen || orders.length >= maxOrders) break;
           if (openPositions.has(mint) || hasPending(mint) || tradedMints.has(mint)) continue;
-          const b = books.get(mint);
-          if (!b || b.complete || slot < b.coolUntil || !b.lastWasBuy) continue;
-          if (b.lastRealSol < 5 || b.lastRealSol > 75) continue;
+          const tr = tracks.get(mint);
+          if (!tr || tr.complete || slot < tr.coolUntil || !tr.lastWasBuy) continue;
+          if (tr.lastRealSol < 5 || tr.lastRealSol > 75) continue;
           const cap = (state.maxBuyLamports(mint) * 90n) / 100n;
           const spend = probeLamports < cap ? probeLamports : cap;
           if (spend < 10_500_000n) continue;
-          b.isProbe = true;
+          tr.isProbe = true;
           orders.push({
             mint,
             side: 'buy',
