@@ -1,4 +1,4 @@
 import { runBot } from './vendor/makefun-bot.ts';
-import { createHarvestBot } from './strategy.ts';
+import { createCtoLadderBot } from './strategy.ts';
 
-await runBot(createHarvestBot());
+await runBot(createCtoLadderBot());
